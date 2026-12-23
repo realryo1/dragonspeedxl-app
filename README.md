@@ -8,6 +8,18 @@ Base 2 step ＋ Hires 4 step（LCM）の構成で高速に動作します。
 - **モデル**: [`realryo1/dragonspeedxl-models`](https://huggingface.co/realryo1/dragonspeedxl-models)（約 7.6GB / CC BY-NC-SA 4.0）
 - **変換スクリプト**: [`realryo1/dragonspeedxl-convert`](https://huggingface.co/realryo1/dragonspeedxl-convert)
 
+## 生成速度（実測）
+
+Snapdragon 8 Elite Gen 5（SM8850）での CLI 実測値です（Base 2 step ＋ Hires 4 step、2 枚目以降）。
+
+| 向き・サイズ | 条件 | 時間 |
+|---|---|---:|
+| 縦（720×1280 → 1080×1920） | LoRA なし | 約 7.9 秒 |
+| 縦（720×1280 → 1080×1920） | LoRA あり | 約 10 秒 |
+| 横（1280×720 → 1920×1080） | LoRA なし | 約 12.5 秒 |
+
+※ 初回はモデル読み込みが加わります（縦 12.1 秒 / 横 13.9 秒）。メモリ節約モード（既定オン）で向きを切り替えると約 2 秒の読み直しが入ります。
+
 ## はじめに
 
 1. **Release** から最新の `app-release.apk` を入れて起動します。
