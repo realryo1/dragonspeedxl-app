@@ -83,7 +83,8 @@ class NativeEngine(private val context: Context) : GenerationEngine {
             )
             if (ticket == 0L) throw IllegalStateException(nativeLastError().ifEmpty { "生成に失敗しました" })
             // Hires を掛けていない Base は、あとから Hires 化できる（ネイティブが latent を保持している間）
-            PendingGeneration(request, ticket, hiresDone = request.hires, carriedTimings = emptyList(), baseTicket = if (request.hires) 0L else ticket, tracker = tracker)
+            PendingGeneration(request, ticket, hiresDone = request.hires, carriedTimings = emptyList(), baseTicket = if (request.hires) 0L else ticket, tracker = tracker,
+                latent = if (request.hires) nativeFinalLatent(ticket) else null)
         }
 
     /** 直前に生成した Base の latent に Hires を掛ける（エンジン側が latent を保持している間のみ有効）。 */
@@ -96,7 +97,27 @@ class NativeEngine(private val context: Context) : GenerationEngine {
             if (ticket == 0L) throw IllegalStateException(nativeLastError().ifEmpty { "Hires に失敗しました" })
             // Base 側の CLIP / Base UNet の時間は引き継ぎ、VAE は Hires 後のものに置き換える
             val request = base.request.copy(hires = true, hiresSteps = hiresSteps, hiresDenoise = hiresDenoise, draft = draft)
-            PendingGeneration(request, ticket, hiresDone = true, carriedTimings = base.timings.filter { it.stage != Stage.VAE }, baseTicket = 0L, tracker = tracker)
+            PendingGeneration(request, ticket, hiresDone = true, carriedTimings = base.timings.filter { it.stage != Stage.VAE }, baseTicket = 0L, tracker = tracker,
+                latent = nativeFinalLatent(ticket))
+        }
+
+    /**
+     * 細部リファイン: bitmap（Hires の最終画像）の rects を、latent（その画像の最終 latent）からタイルのグラフ 1 枚ずつ描き直し、
+     * 高周波だけを移植した新しい画像を返す。request はその画像の生成条件（LoRA は resolve 済み）。元の bitmap は変えない。
+     */
+    suspend fun refineRegions(request: GenerationRequest, latent: FloatArray, bitmap: Bitmap, rects: List<RefineRect>, denoise: Double, onProgress: (Progress) -> Unit): Pair<Bitmap, List<StageTiming>> =
+        withContext(Dispatchers.Default) {
+            check(ready) { "エンジンが初期化されていません" }
+            ClipService.start(context, modelDir.absolutePath, libDir)
+            val w = bitmap.width; val h = bitmap.height
+            val argb = IntArray(w * h).also { bitmap.getPixels(it, 0, w, 0, 0, w, h) }
+            val rc = IntArray(rects.size * 4).also { a -> rects.forEachIndexed { i, r -> a[i * 4] = r.x; a[i * 4 + 1] = r.y; a[i * 4 + 2] = r.w; a[i * 4 + 3] = r.h } }
+            val tracker = StageTracker(onProgress)
+            val arr = nativeRefineRegions(
+                request.prompt, request.seed, request.hiresSteps, request.orientation == Orientation.PORTRAIT,
+                request.lora, request.loraAlpha, request.loraTeAlpha, latent, argb, w, h, rc, denoise, tracker.listener,
+            ) ?: throw IllegalStateException(nativeLastError().ifEmpty { "細部リファインに失敗しました" })
+            toBitmap(arr) to tracker.finish()
         }
 
     override suspend fun await(pending: PendingGeneration, onProgress: (Progress) -> Unit): GenerationResult =
@@ -107,7 +128,7 @@ class NativeEngine(private val context: Context) : GenerationEngine {
                 ?: throw IllegalStateException(nativeLastError().ifEmpty { "VAE に失敗しました" })
             GenerationResult(
                 pending.request, toBitmap(arr), pending.carriedTimings + tracker.finish(),
-                hiresDone = pending.hiresDone, baseHandle = pending.baseTicket,
+                hiresDone = pending.hiresDone, baseHandle = pending.baseTicket, latent = pending.latent,
             )
         }
 
@@ -189,6 +210,11 @@ class NativeEngine(private val context: Context) : GenerationEngine {
     private external fun nativeBeginRefine(baseTicket: Long, hiresSteps: Int, hiresDenoise: Double, draft: Boolean, listener: Listener): Long
     private external fun nativeAwait(ticket: Long, listener: Listener): IntArray?
     private external fun nativeCanRefine(baseTicket: Long): Boolean
+    private external fun nativeFinalLatent(ticket: Long): FloatArray?
+    private external fun nativeRefineRegions(
+        prompt: String, seed: Long, hiresSteps: Int, portrait: Boolean, lora: String, loraAlpha: Float, loraTeAlpha: Float,
+        latent: FloatArray, argb: IntArray, w: Int, h: Int, rects: IntArray, denoise: Double, listener: Listener,
+    ): IntArray?
     private external fun nativeLoadModels(portrait: Boolean, listener: Listener): String
     private external fun nativePrefetch(portrait: Boolean)
     private external fun nativeModelState(portrait: Boolean): Int

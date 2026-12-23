@@ -328,6 +328,27 @@ internal object LowRank {
      * a の新しい行 = Yᵀ Qᵀ = Yᵀ R⁻ᵀ A、b の新しい列 = N Y = B Rᵀ Y とする。計算は R の大きさ（lane の数）の行列と、Gram の内積だけ。
      */
     fun truncate(a: List<FloatArray>, b: List<FloatArray>, k: Int): Pair<Array<DoubleArray>, Array<DoubleArray>> {
+        if (NativeLora.ok && a.isNotEmpty()) truncateNative(a, b, k)?.let { return it }
+        return truncateKotlin(a, b, k)
+    }
+
+    /** C++（NEON）版。Kotlin 版と同じ計算（Gram と組み立ては float、内積の和は double）。失敗したら null（Kotlin 版で計算し直す）。 */
+    private fun truncateNative(a: List<FloatArray>, b: List<FloatArray>, k: Int): Pair<Array<DoubleArray>, Array<DoubleArray>>? {
+        val r = a.size
+        require(b.size == r)
+        val inC = a[0].size
+        val outC = b[0].size
+        val fa = FloatArray(r * inC).also { for (l in 0 until r) a[l].copyInto(it, l * inC) }
+        val fb = FloatArray(r * outC).also { for (l in 0 until r) b[l].copyInto(it, l * outC) }
+        val oa = FloatArray(k * inC)
+        val ob = FloatArray(k * outC)
+        val kk = NativeLora.truncate(fa, fb, r, inC, outC, k, oa, ob)
+        if (kk < 0) return null
+        return Array(kk) { l -> DoubleArray(inC) { oa[l * inC + it].toDouble() } } to Array(kk) { l -> DoubleArray(outC) { ob[l * outC + it].toDouble() } }
+    }
+
+    /** Kotlin 版（PC の JVM のテストと、ネイティブが使えないとき）。 */
+    internal fun truncateKotlin(a: List<FloatArray>, b: List<FloatArray>, k: Int): Pair<Array<DoubleArray>, Array<DoubleArray>> {
         val r = a.size
         require(b.size == r && r > 0)
         val inC = a[0].size

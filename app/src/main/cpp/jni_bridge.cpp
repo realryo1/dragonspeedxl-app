@@ -150,6 +150,56 @@ Java_com_dragonspeedxl_app_engine_NativeEngine_nativeAwait(JNIEnv* env, jobject,
     return arr;
 }
 
+// ticket（nativeBegin / nativeBeginRefine が返したもの）の Hires の最終 latent（4×lh×lw の float。履歴に保存して、あとで領域リファインに使う）。
+// 持っていなければ null。nativeBegin の直後（次のジョブを始める前）に呼ぶ。
+JNIEXPORT jfloatArray JNICALL
+Java_com_dragonspeedxl_app_engine_NativeEngine_nativeFinalLatent(JNIEnv* env, jobject, jlong ticket) {
+    if (!g_pipe) return nullptr;
+    std::vector<float> lat;
+    int lh = 0, lw = 0;
+    if (!g_pipe->FinalLatent(static_cast<uint64_t>(ticket), &lat, &lh, &lw)) return nullptr;
+    jfloatArray arr = env->NewFloatArray(static_cast<jsize>(lat.size()));
+    if (arr) env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(lat.size()), lat.data());
+    return arr;
+}
+
+// 領域リファイン（細部・線の明瞭化。docs/refine.md）。画像（w×h の ARGB）と、その最終 latent（4×(h/8)×(w/8)）と生成条件を受け取り、
+// rects（x, y, w, h の並び。画素）を順に描き直した画像 [w, h, ARGB...] を返す。失敗は null（理由は nativeLastError）。
+JNIEXPORT jintArray JNICALL
+Java_com_dragonspeedxl_app_engine_NativeEngine_nativeRefineRegions(JNIEnv* env, jobject, jstring prompt, jlong seed, jint hires_steps, jboolean portrait,
+                                                                   jstring lora, jfloat lora_alpha, jfloat lora_te_alpha, jfloatArray latent,
+                                                                   jintArray argb, jint w, jint h, jintArray rects, jdouble denoise, jobject listener) {
+    g_err().clear();
+    if (!g_pipe) { g_err() = "エンジンが初期化されていません"; return nullptr; }
+    if (w <= 0 || h <= 0 || w % 8 != 0 || h % 8 != 0 || env->GetArrayLength(argb) != w * h) { g_err() = "画像の寸法が不正です"; return nullptr; }
+    const int lh = h / 8, lw = w / 8;
+    if (env->GetArrayLength(latent) != 4 * lh * lw) { g_err() = "latent の寸法が画像と合いません"; return nullptr; }
+    dsxl::GenParams gp;
+    gp.prompt = ToStd(env, prompt); gp.seed = seed;
+    gp.hires = true; gp.hires_steps = hires_steps;
+    gp.portrait = portrait == JNI_TRUE;
+    gp.lora_adapter = ToStd(env, lora);
+    gp.lora_alpha = lora_alpha;
+    gp.lora_te_alpha = lora_te_alpha;
+    std::vector<float> lat(static_cast<size_t>(4) * lh * lw);
+    env->GetFloatArrayRegion(latent, 0, static_cast<jsize>(lat.size()), lat.data());
+    std::vector<int> rc(static_cast<size_t>(env->GetArrayLength(rects)));
+    if (!rc.empty()) env->GetIntArrayRegion(rects, 0, static_cast<jsize>(rc.size()), rc.data());
+    dsxl::Image img;
+    img.w = w; img.h = h;
+    img.argb.resize(static_cast<size_t>(w) * h);
+    env->GetIntArrayRegion(argb, 0, w * h, img.argb.data());
+    img.rgb.resize(static_cast<size_t>(w) * h * 3);
+    for (size_t i = 0; i < img.argb.size(); i++) {
+        const uint32_t v = static_cast<uint32_t>(img.argb[i]);
+        img.rgb[i * 3] = static_cast<uint8_t>(v >> 16); img.rgb[i * 3 + 1] = static_cast<uint8_t>(v >> 8); img.rgb[i * 3 + 2] = static_cast<uint8_t>(v);
+    }
+    const bool ok = g_pipe->RefineRegions(gp, lat, lh, lw, rc, denoise, MakeProgress(env, listener), &img, &g_err());
+    // 成功でも解除する: 窓の VAE はこの関数の中（busy の間）で終わるので、VAE のスレッドの解除は飛ばされている
+    g_pipe->ReleaseVotes();
+    return ok ? ToJava(env, img) : nullptr;
+}
+
 // base_ticket の Base latent に、まだ Hires を掛けられるか
 JNIEXPORT jboolean JNICALL Java_com_dragonspeedxl_app_engine_NativeEngine_nativeCanRefine(JNIEnv*, jobject, jlong base_ticket) {
     return g_pipe && g_pipe->CanRefine(static_cast<uint64_t>(base_ticket)) ? JNI_TRUE : JNI_FALSE;

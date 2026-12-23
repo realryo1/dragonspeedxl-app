@@ -1,6 +1,7 @@
 package com.dragonspeedxl.app.data
 
 import com.dragonspeedxl.app.engine.Orientation
+import com.dragonspeedxl.app.engine.RefineRect
 import com.dragonspeedxl.app.lora.LoraUse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -50,6 +51,14 @@ class PngInfoTest {
             prompt = "hatsune miku", hires = false, loras = listOf(LoraUse("mmm", 1.2f)),
             variant = "_draft", orientation = Orientation.LANDSCAPE,
         )))
+    }
+
+    @Test
+    fun detailRegionsAreQuoted() {
+        val it = item().copy(parentId = "0", detailRegions = listOf(RefineRect(215, 510, 230, 200), RefineRect(490, 340, 280, 110)), detailDenoise = 0.3)
+        val text = PngInfo.infotext(it)
+        assertTrue(text, text.endsWith(
+            "Hires upscaler: Latent (nearest-exact), Detailer regions: \"215,510,230,200; 490,340,280,110\", Detailer denoise: 0.3, Version: dragonspeedXL"))
     }
 
     @Test

@@ -43,6 +43,11 @@ object PngInfo {
                 add("Hires upscaler: Latent (nearest-exact)")
             }
             if (item.variant == DRAFT_VARIANT) add("Decoder: TAESD")   // 速度優先の最終画像は、VAE ではなく TAESD でデコードした
+            if (item.detailed) {
+                // 細部リファイン（領域の描き直し。dragonspeedXL 独自の項目）。値にカンマを含むので、A1111 と同じく引用符で囲む
+                add("Detailer regions: \"${item.detailRegions.joinToString("; ") { "${it.x},${it.y},${it.w},${it.h}" }}\"")
+                add("Detailer denoise: ${num(item.detailDenoise)}")
+            }
             add("Version: dragonspeedXL")
         }
         return "${item.prompt}$loras\nNegative prompt: \n${params.joinToString(", ")}"

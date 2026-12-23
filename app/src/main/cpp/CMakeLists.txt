@@ -14,7 +14,9 @@ add_library(dsxl_native SHARED
     engine/clip_service.cpp
     engine/preview.cpp
     engine/refine.cpp
-    engine/pipeline.cpp)
+    engine/pipeline.cpp
+    engine/lora_mix.cpp
+    lora_mix_jni.cpp)
 
 target_include_directories(dsxl_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${QNN_INCLUDE})
 # debug でも最適化する（端末に入れるのは主に debug。-O0 だと VAE の合成・RGB 変換・FP16 変換などの CPU のループが遅い）。

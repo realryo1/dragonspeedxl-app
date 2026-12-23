@@ -980,7 +980,7 @@ uint64_t Pipeline::Begin(const GenParams& p_in, const ProgressFn& progress, std:
     have_base_ = false;
     base_ticket_ = 0;
     base_latent_.clear();
-    final_latent_.clear(); final_ready_ = false;
+    final_latent_.clear(); final_ready_ = false; final_ticket_ = 0;
     const uint64_t ticket = ++ticket_counter_;
     base_file_ = GraphKey(p.portrait, false);
     tile_file_ = GraphKey(p.portrait, true);
@@ -1012,6 +1012,7 @@ uint64_t Pipeline::Begin(const GenParams& p_in, const ProgressFn& progress, std:
     stream.ticket = ticket; stream.gpu_vae = p.gpu_vae;
     // 速度優先のときは、最終ステップの途中から VAE（GPU）を始める仕組みは使わない（VAE を省くので）
     if (!Hires(progress, &latent, &lh, &lw, p.draft ? nullptr : &stream, err)) { AbortStream(stream); return 0; }
+    final_ticket_ = ticket;
     if (stream.started) return ticket;   // タイル Hires の最終ステップの途中から、VAE はもう裏で始まっている
     return p.draft ? StartDraftDecode(ticket, std::move(latent), lh, lw, p.gpu_vae, err)
                    : StartDecode(ticket, std::move(latent), lh, lw, p.gpu_vae, err);
@@ -1035,6 +1036,7 @@ uint64_t Pipeline::BeginRefine(uint64_t base_ticket, int hires_steps, double hir
     Stream stream;
     stream.ticket = ticket; stream.gpu_vae = last_.gpu_vae;
     if (!Hires(progress, &latent, &lh, &lw, last_.draft ? nullptr : &stream, err)) { AbortStream(stream); return 0; }
+    final_ticket_ = ticket;
     if (stream.started) return ticket;
     return last_.draft ? StartDraftDecode(ticket, std::move(latent), lh, lw, last_.gpu_vae, err)
                        : StartDecode(ticket, std::move(latent), lh, lw, last_.gpu_vae, err);
@@ -1054,20 +1056,78 @@ bool Pipeline::RefineRegion(int x, int y, int w, int h, double denoise, const Pr
     }
     auto tile = Acquire(tile_file_, err);
     if (!tile) return false;
-    const TensorDesc* sd = tile->Input("sample");
+    cancel_ = false;
+    if (!tile->ApplyAdapter(AdapterPath(last_.lora_adapter), err)) return false;   // 生成と同じ super adapter
+    lib_.Vote();
+    return RefineWindowOnce(*tile, final_latent_, lh, lw, x, y, w, h, denoise, progress, img, err);
+}
+
+bool Pipeline::FinalLatent(uint64_t ticket, std::vector<float>* out, int* lh, int* lw) {
+    std::lock_guard<std::mutex> fg(fg_mu_);
+    if (ticket == 0 || ticket != final_ticket_ || !final_ready_.load() || final_latent_.empty()) return false;
+    *out = final_latent_; *lh = final_lh_; *lw = final_lw_;
+    return true;
+}
+
+bool Pipeline::RefineRegions(const GenParams& p_in, const std::vector<float>& latent, int lh, int lw, const std::vector<int>& rects, double denoise,
+                             const ProgressFn& progress, Image* img, std::string* err) {
+    std::lock_guard<std::mutex> fg(fg_mu_);
+    BusyGuard busy(fg_busy_);
+    if (lh <= 0 || lw <= 0 || latent.size() != static_cast<size_t>(4) * lh * lw) { if (err) *err = "latent の寸法が不正です"; return false; }
+    if (!img || img->w != lw * 8 || img->h != lh * 8 || img->rgb.size() != static_cast<size_t>(3) * img->w * img->h) {
+        if (err) *err = "画像の寸法が latent と合いません";
+        return false;
+    }
+    if (rects.empty() || rects.size() % 4 != 0) { if (err) *err = "領域が指定されていません"; return false; }
+    if (!HasUnet(dir_)) { if (err) *err = "モデルファイルがありません: " + MissingFiles(dir_); return false; }
+    GenParams p = p_in;
+    p.hires = true; p.draft = false;   // 窓のデコードは VAE（細部を出すため。速度優先の TAESD は使わない）
+    if (!FileExists(AdapterPath(p.lora_adapter))) { if (err) *err = "LoRA の adapter がありません: " + AdapterPath(p.lora_adapter); return false; }
+    cancel_ = false;
+    if (prev_) prev_->Reset();
+    // 条件を差し替える。直前の Base（Hires 化の元）とは条件が変わりうるので、Hires 化はできなくする
+    last_ = p;
+    have_base_ = false;
+    base_ticket_ = 0;
+    base_file_ = GraphKey(p.portrait, false);
+    tile_file_ = GraphKey(p.portrait, true);
+    lib_.Vote();
+    progress(PStage::kText, 1, 1);
+    const std::string key = EncodeKey(p);
+    if (enc_key_.empty() || key != enc_key_ || hidden_.empty() || pooled_.empty()) {
+        enc_key_.clear();
+        Prefetch(tile_file_);   // CLIP は別プロセスなので、タイルの UNet の読み込みと並行して動く
+        if (!Encode(p.prompt, &hidden_, &pooled_, err)) return false;
+        enc_key_ = key;
+    } else {
+        __android_log_print(ANDROID_LOG_INFO, "dsxl-pipe", "refine: encode cached (CLIP skipped)");
+    }
+    auto tile = Acquire(tile_file_, err);
+    if (!tile) return false;
+    if (!tile->ApplyAdapter(AdapterPath(p.lora_adapter), err)) return false;   // 生成と同じ super adapter
+    for (size_t i = 0; i < rects.size(); i += 4) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!RefineWindowOnce(*tile, latent, lh, lw, rects[i], rects[i + 1], rects[i + 2], rects[i + 3], denoise, progress, img, err)) return false;
+        __android_log_print(ANDROID_LOG_INFO, "dsxl-time", "refine window %zu/%zu (%d,%d %dx%d denoise %.2f): %.0f ms", i / 4 + 1, rects.size() / 4,
+                            rects[i], rects[i + 1], rects[i + 2], rects[i + 3], denoise,
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    return true;
+}
+
+bool Pipeline::RefineWindowOnce(QnnModel& tile, const std::vector<float>& latent, int lh, int lw, int x, int y, int w, int h, double denoise,
+                                const ProgressFn& progress, Image* img, std::string* err) {
+    const TensorDesc* sd = tile.Input("sample");
     if (!sd || sd->dims.size() != 4) { if (err) *err = "タイル UNet の入力 sample が不正です"; return false; }
     const int th = sd->dims[2], tw = sd->dims[3];
     RefineWindow win;
     if (!PlanRefineWindow(x, y, w, h, img->w, img->h, tw * 8, th * 8, &win, err)) return false;
-    cancel_ = false;
-    if (!tile->ApplyAdapter(AdapterPath(last_.lora_adapter), err)) return false;   // 生成と同じ super adapter
-    lib_.Vote();
 
     // 窓の latent を、最終 latent から切り出す（ズーム 1 倍）。部分 denoise: latent + noise * sigma0
     std::vector<float> xw(static_cast<size_t>(4) * th * tw);
     const int ly0 = win.y0 / 8, lx0 = win.x0 / 8;
     for (int c = 0; c < 4; c++) for (int r = 0; r < th; r++)
-        std::copy(final_latent_.begin() + (static_cast<size_t>(c) * lh + ly0 + r) * lw + lx0, final_latent_.begin() + (static_cast<size_t>(c) * lh + ly0 + r) * lw + lx0 + tw,
+        std::copy(latent.begin() + (static_cast<size_t>(c) * lh + ly0 + r) * lw + lx0, latent.begin() + (static_cast<size_t>(c) * lh + ly0 + r) * lw + lx0 + tw,
                   xw.begin() + (static_cast<size_t>(c) * th + r) * tw);
     static const Schedule sched;
     const std::vector<double> sig = sched.SgmUniformTail(std::max(1, last_.hires_steps), denoise);
@@ -1078,7 +1138,7 @@ bool Pipeline::RefineRegion(int x, int y, int w, int h, double denoise, const Pr
 
     // 窓は 1 枚のタイル: 重なりも eps の平均も無い（SampleTiled の 1 枚の場合）。プレビューは出さない
     suppress_preview_ = true;
-    const bool ok = SampleTiled(*tile, PStage::kHiresUnet, sig, xw, th, tw, rng, progress, nullptr, err);
+    const bool ok = SampleTiled(tile, PStage::kHiresUnet, sig, xw, th, tw, rng, progress, nullptr, err);
     suppress_preview_ = false;
     if (!ok) return false;
 

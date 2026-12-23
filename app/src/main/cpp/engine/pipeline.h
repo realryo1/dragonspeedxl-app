@@ -80,6 +80,13 @@ public:
     // 直前の生成の画像でなければ（latent の寸法が合わなければ）失敗する。同じ画像に何度でも続けて呼べる（領域ごとに）。
     // 窓 1 枚で約 2 秒（推定。UNet 約 1 秒、VAE 約 1 秒）。生成中のプレビューは出さない。失敗のあとは ReleaseVotes を呼ぶ。
     bool RefineRegion(int x, int y, int w, int h, double denoise, const ProgressFn& progress, Image* img, std::string* err);
+    // 領域リファインの一般形（アプリ用）。p（その画像の生成条件: prompt・seed・portrait・hires_steps・LoRA）と、その画像の最終 latent（4×lh×lw）を
+    // 呼び出し側が渡す（履歴に保存した latent で、前の画像にも掛けられる）。rects は (x, y, w, h) の並び（画素）で、順に描き直す。
+    // 条件付けは p で作り直す（前回と同じなら CLIP は省く）。直前の Base の Hires 化（BeginRefine）はできなくなる。
+    bool RefineRegions(const GenParams& p, const std::vector<float>& latent, int lh, int lw, const std::vector<int>& rects, double denoise,
+                       const ProgressFn& progress, Image* img, std::string* err);
+    // ticket（Begin / BeginRefine が返したもの）の Hires の最終 latent（4×lh×lw）。その ticket の latent をもう持っていなければ false。
+    bool FinalLatent(uint64_t ticket, std::vector<float>* out, int* lh, int* lw);
     // 領域リファインができるか（直前の生成が Hires まで終わっていて、最終 latent を持っている）
     bool CanRefineRegion() const { return final_ready_.load(); }
     // 同期版（Begin + Await）。CLI 用。
@@ -232,7 +239,11 @@ private:
     std::vector<float> final_latent_;
     int final_lh_ = 0, final_lw_ = 0;
     std::atomic<bool> final_ready_{false};
+    uint64_t final_ticket_ = 0;     // final_latent_ を作ったジョブの ticket（FinalLatent 用。fg_mu_ の中で触る）
     uint64_t refine_counter_ = 0;   // 領域リファインの乱数を、呼ぶたびに変える
+    // 窓 1 枚の描き直し（RefineRegion / RefineRegions の本体）。条件付け（hidden_ / pooled_）と last_ は呼び出し側が整える
+    bool RefineWindowOnce(QnnModel& tile, const std::vector<float>& latent, int lh, int lw, int x, int y, int w, int h, double denoise,
+                          const ProgressFn& progress, Image* img, std::string* err);
     // hidden_ / pooled_ を作った条件（プロンプト、使った CLIP と adapter、TE の強さ）。同じなら CLIP を実行しない（LoRA のときは CLIP の読み込みごと省ける）
     std::string enc_key_;
     std::string EncodeKey(const GenParams& p) const;

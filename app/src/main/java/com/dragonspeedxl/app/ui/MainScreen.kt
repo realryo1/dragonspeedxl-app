@@ -47,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -458,14 +459,19 @@ private fun Viewer(vm: MainViewModel) {
         }
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (item == null) {
-                    Text("Job", style = MaterialTheme.typography.titleMedium)
-                } else {
-                    Text("Job #${item.jobId}", style = MaterialTheme.typography.titleMedium, maxLines = 1)
-                    Badge(item.kind)
-                    if (item.variant.isNotEmpty()) Badge(item.variant.trimStart('_'))
+                // 左のまとまり（Job 番号とバッジ）は残りの幅に収める。狭いときは Job 番号を省略する
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (item == null) {
+                        Text("Job", style = MaterialTheme.typography.titleMedium)
+                    } else {
+                        Text("Job #${item.jobId}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Badge(item.kind)
+                        if (item.variant.isNotEmpty()) Badge(item.variant.trimStart('_'))
+                        if (item.detailed) Badge("細部")
+                    }
                 }
-                Spacer(Modifier.weight(1f))
+                // ✨細部: 領域を選んで描き直す（Hires の画像で、latent を保存してあるものだけ）
+                FilledTonalButton(shape = AppShape, onClick = { vm.openDetail() }, enabled = vm.canDetail(item), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("✨細部") }
                 OutlinedButton(shape = AppShape, onClick = { clipboard.setText(AnnotatedString(vm.prompt)) }, contentPadding = PaddingValues(horizontal = 12.dp)) { Text("コピー") }
                 OutlinedButton(shape = AppShape, onClick = { vm.useAsBase() }, enabled = item != null && !vm.busy, contentPadding = PaddingValues(horizontal = 12.dp)) { Text("↙流用") }
                 IconButton(onClick = { vm.saveToGallery() }, enabled = vm.previewBitmap != null && !vm.busy) {
@@ -475,6 +481,12 @@ private fun Viewer(vm: MainViewModel) {
         }
     }
     if (fullscreen) vm.displayBitmap?.let { FullscreenPreview(it) { fullscreen = false } }
+    if (vm.detailEditing) {
+        val bmp = vm.previewBitmap
+        val o = item?.orientation
+        if (bmp != null && o != null) DetailEditor(bmp, o, onCancel = { vm.closeDetail() }, onRun = { vm.refineDetail(it) })
+        else LaunchedEffect(Unit) { vm.closeDetail() }
+    }
 }
 
 /** 親の左右の余白（padding）を打ち消して、画面の端まで広げる。 */
@@ -587,6 +599,7 @@ private fun History(vm: MainViewModel) {
             HistoryBody(vm)
         }
     }
+    vm.comparePair?.let { (a, b) -> CompareViewer(vm, a, b) }
 }
 
 @Composable
@@ -610,12 +623,22 @@ private fun HistoryBody(vm: MainViewModel) {
                     Text("${vm.historySelectedIds.size}件削除")
                 }
             }
-            if (vm.historyPageCount > 1 || vm.historyPage > 1) {
+            val paged = vm.historyPageCount > 1 || vm.historyPage > 1
+            if (paged) {
                 // ランダム表示中も有効。押すとランダムを解除し、表示中のページの前後へ移る（historyPrev / historyNext）
                 PagerButton("⬅", enabled = vm.historyPage > 1) { vm.historyPrev() }
                 PagerButton("➡", enabled = vm.historyPage < vm.historyPageCount) { vm.historyNext() }
-                Text("${vm.historyPage} / ${vm.historyPageCount}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            // 比較: 2 枚を選ぶと、全画面で境界線をずらして見比べる（ページ表示 n / n の左隣）
+            if (!vm.historyDeleteMode) PagerButton(if (vm.historyCompareMode) "🔙" else "比較", enabled = vm.history.size >= 2 || vm.historyCompareMode) { vm.toggleHistoryCompareMode() }
+            if (paged) Text("${vm.historyPage} / ${vm.historyPageCount}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (vm.historyCompareMode) {
+            Text(
+                if (vm.compareIds.isEmpty()) "比べる 2 枚をタップ（1 枚目が A、2 枚目が B）" else "もう 1 枚タップすると比較を開きます（A を選択済み）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
         val items = vm.historyPageItems
         if (items.isEmpty()) {
@@ -652,12 +675,27 @@ private fun HistoryCell(vm: MainViewModel, item: HistoryItem, modifier: Modifier
         modifier
             .aspectRatio(1f)
             .background(MaterialTheme.colorScheme.surface)
-            .clickable { if (deleting) vm.toggleHistorySelected(item.id) else vm.selectHistory(item) },
+            .clickable {
+                when {
+                    deleting -> vm.toggleHistorySelected(item.id)
+                    vm.historyCompareMode -> vm.toggleCompareSelected(item.id)
+                    else -> vm.selectHistory(item)
+                }
+            },
     ) {
         thumb?.let { Image(it.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
         CellLabel(item.tileLabel, Modifier.align(Alignment.TopStart).padding(2.dp), strong = item.hires)
         CellLabel("#${item.jobId}", Modifier.align(Alignment.BottomStart).padding(2.dp))
-        if (selected && !deleting) Box(Modifier.fillMaxSize().border(3.dp, MaterialTheme.colorScheme.primary))
+        val compareIndex = if (vm.historyCompareMode) vm.compareIds.indexOf(item.id) else -1
+        if (compareIndex >= 0) {
+            Box(Modifier.fillMaxSize().border(3.dp, MaterialTheme.colorScheme.tertiary))
+            Text(
+                if (compareIndex == 0) "A" else "B",
+                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onTertiary,
+                modifier = Modifier.align(Alignment.TopEnd).padding(4.dp).clip(CircleShape).background(MaterialTheme.colorScheme.tertiary).padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        } else if (selected && !deleting && !vm.historyCompareMode) Box(Modifier.fillMaxSize().border(3.dp, MaterialTheme.colorScheme.primary))
         if (deleting) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = if (checked) 0.5f else 0.15f)))
             Checkbox(checked = checked, onCheckedChange = { vm.toggleHistorySelected(item.id) }, modifier = Modifier.align(Alignment.TopEnd).size(32.dp))

@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import android.util.LruCache
 import com.dragonspeedxl.app.engine.GenerationResult
 import com.dragonspeedxl.app.engine.Orientation
+import com.dragonspeedxl.app.engine.RefineRect
 import com.dragonspeedxl.app.lora.LoraConverter
 import com.dragonspeedxl.app.lora.LoraUse
 import org.json.JSONArray
@@ -38,7 +39,15 @@ data class HistoryItem(
     val variant: String = "",
     /** 使った LoRA の名前（models/loras/<名前>.4g.bin）と強さ w（選んだ順）。空なら LoRA なし。流用のとき、LoRA の欄をこれに合わせる。 */
     val loras: List<LoraUse> = emptyList(),
+    /** 細部リファインの結果なら、元の項目の id（空なら通常の生成）。 */
+    val parentId: String = "",
+    /** 細部リファインで描き直した領域（最終画像の画素。累積: 元の項目の領域のあとに、今回の領域が続く）と denoise。 */
+    val detailRegions: List<RefineRect> = emptyList(),
+    val detailDenoise: Double = 0.0,
 ) {
+    /** 細部リファインを掛けた画像か */
+    val detailed: Boolean get() = detailRegions.isNotEmpty()
+
     /** SSXL の webui と同じ形式のジョブ ID（16 進 10 桁。例 58e078900f）。id（作成時刻ミリ秒）の下位 40 ビット。 */
     val jobId: String get() = "%010x".format((id.toLongOrNull() ?: 0L) and 0xFFFFFFFFFFL)
 
@@ -46,7 +55,8 @@ data class HistoryItem(
     val kind: String get() = if (hires) "HIRES" else "BASE"
 
     /** 履歴タイルのラベル。縦長・変種のときは付け足す（例: HIRES·縦·half）。 */
-    val tileLabel: String get() = kind + (if (orientation == Orientation.PORTRAIT) "·縦" else "") + (if (variant.isEmpty()) "" else "·" + variant.trimStart('_'))
+    val tileLabel: String get() = kind + (if (orientation == Orientation.PORTRAIT) "·縦" else "") + (if (variant.isEmpty()) "" else "·" + variant.trimStart('_')) +
+        (if (detailed) "·細部" else "")
 }
 
 /** 履歴の取り込みの結果。added は足した件数、skipped は同じ id が既にあって飛ばした件数、noImage は画像が zip に無くて足さなかった件数。 */
@@ -73,7 +83,8 @@ class HistoryStore(context: Context) {
                 id = o.getString("id"),
                 prompt = o.getString("prompt"),
                 seed = o.getLong("seed"),
-                orientation = Orientation.valueOf(o.getString("orientation")),
+                // 新しい版の向き（TALL など）は縦として読む。書き戻すときは元の値を残す（write）
+                orientation = runCatching { Orientation.valueOf(o.getString("orientation")) }.getOrDefault(Orientation.PORTRAIT),
                 hires = o.getBoolean("hires"),
                 totalMillis = o.getLong("totalMillis"),
                 createdAt = o.getLong("createdAt"),
@@ -82,7 +93,19 @@ class HistoryStore(context: Context) {
                 denoise = o.optDouble("denoise", 0.39),
                 variant = o.optString("variant", ""),
                 loras = parseLoras(o),
+                parentId = o.optString("parentId", ""),
+                detailRegions = parseRegions(o),
+                detailDenoise = o.optDouble("detailDenoise", 0.0),
             )
+        }
+    }
+
+    /** 細部リファインの領域（"detailRegions": [[x, y, w, h], …]）。無ければ空。 */
+    private fun parseRegions(o: JSONObject): List<RefineRect> {
+        val arr = o.optJSONArray("detailRegions") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val r = arr.optJSONArray(i) ?: return@mapNotNull null
+            if (r.length() != 4) null else RefineRect(r.getInt(0), r.getInt(1), r.getInt(2), r.getInt(3))
         }
     }
 
@@ -106,23 +129,71 @@ class HistoryStore(context: Context) {
         loras = result.request.loras,
     )
 
-    /** 画像（PNG。1080p で重い）と index.json を書く。画像には生成情報（A1111 互換の parameters）を入れる。別スレッドで呼んでよい（排他あり）。 */
-    fun save(result: GenerationResult, item: HistoryItem) {
-        File(dir, "${item.id}.png").writeBytes(PngInfo.embed(encodePng(result.bitmap), PngInfo.infotext(item)))   // 圧縮は排他の外（長いので、他の操作を待たせない）
+    /**
+     * 画像（PNG。1080p で重い）と index.json を書く。画像には生成情報（A1111 互換の parameters）を入れる。別スレッドで呼んでよい（排他あり）。
+     * latent（Hires の最終 latent）があれば <id>.latent に保存する（細部リファインに使う）。
+     */
+    fun save(bitmap: Bitmap, item: HistoryItem, latent: FloatArray?) {
+        File(dir, "${item.id}.png").writeBytes(PngInfo.embed(encodePng(bitmap), PngInfo.infotext(item)))   // 圧縮は排他の外（長いので、他の操作を待たせない）
+        if (latent != null) runCatching { writeLatent(latentFile(item.id), latent, item.orientation) }
+            .onFailure { android.util.Log.w("dsxl-history", "latent save failed: $it") }   // 無くても画像の保存は成り立つ（細部リファインができないだけ）
         synchronized(lock) { write(listOf(item) + load()) }
     }
 
+    fun save(result: GenerationResult, item: HistoryItem) = save(result.bitmap, item, result.latent)
+
     fun add(result: GenerationResult, id: String = newId()): HistoryItem = itemFor(result, id).also { save(result, it) }
 
-    fun delete(item: HistoryItem) {
-        File(dir, "${item.id}.png").delete()
-        synchronized(lock) { write(load().filterNot { it.id == item.id }) }
-    }
+    fun delete(item: HistoryItem) = deleteAll(listOf(item))
 
     fun deleteAll(items: Collection<HistoryItem>) {
         val ids = items.map { it.id }.toSet()
-        ids.forEach { File(dir, "$it.png").delete() }
+        ids.forEach { File(dir, "$it.png").delete(); latentFile(it).delete() }
         synchronized(lock) { write(load().filterNot { it.id in ids }) }
+    }
+
+    // ---- 最終 latent（細部リファイン用）----
+    // 形式: "DSXLLAT1"（8 バイト）、lh・lw（int32 LE）、4×lh×lw 個の fp16（LE）。縦 1080×1920 で約 260KB。
+    // 書き出し（zip）には入れない（取り込んだ履歴には、細部リファインは掛けられない）。
+
+    private fun latentFile(id: String) = File(dir, "$id.latent")
+
+    /** この項目に、細部リファインに使う latent があるか。 */
+    fun hasLatent(item: HistoryItem): Boolean = latentFile(item.id).isFile && runCatching {
+        // 新しい版の項目（2:1 縦、×2）は latent の大きさがこの版の向きと合わないので、リファインの対象にしない
+        val h = ByteArray(16)
+        java.io.FileInputStream(latentFile(item.id)).use { s -> if (s.read(h) != 16) return@runCatching false }
+        val b = java.nio.ByteBuffer.wrap(h).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.position(8)
+        b.int == item.orientation.hiresH / 8 && b.int == item.orientation.hiresW / 8
+    }.getOrDefault(false)
+
+    /** 項目の latent（4×lh×lw）。無い・壊れているときは null。 */
+    fun loadLatent(item: HistoryItem): FloatArray? = runCatching {
+        val b = java.nio.ByteBuffer.wrap(latentFile(item.id).readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val magic = ByteArray(8).also { b.get(it) }
+        if (String(magic, Charsets.US_ASCII) != LATENT_MAGIC) return@runCatching null
+        val lh = b.int; val lw = b.int
+        val n = 4 * lh * lw
+        if (lh <= 0 || lw <= 0 || b.remaining() != n * 2) return@runCatching null
+        FloatArray(n) { android.util.Half.toFloat(b.short) }
+    }.getOrNull()
+
+    /** 元の項目の latent を、新しい項目へ写す（細部リファインの結果も、続けてリファインできるように）。 */
+    fun copyLatent(from: HistoryItem, toId: String) {
+        val src = latentFile(from.id)
+        if (src.isFile) runCatching { src.copyTo(latentFile(toId), overwrite = true) }
+    }
+
+    private fun writeLatent(f: File, latent: FloatArray, o: Orientation) {
+        val lh = o.hiresH / 8; val lw = o.hiresW / 8   // 縦 240×135、横 135×240
+        require(latent.size == 4 * lh * lw) { "latent の大きさが想定外（${latent.size}）" }
+        val b = java.nio.ByteBuffer.allocate(16 + latent.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put(LATENT_MAGIC.toByteArray(Charsets.US_ASCII)).putInt(lh).putInt(lw)
+        for (v in latent) b.putShort(android.util.Half.toHalf(v))
+        val tmp = File(f.path + ".part")
+        tmp.writeBytes(b.array())
+        if (!tmp.renameTo(f)) { tmp.delete(); error("latent を保存できない") }
     }
 
     /** 一覧のサムネイルの覚え（キーは id・ファイルの時刻・縮小の大きさ）。ページを戻したり履歴を開き直したりしたときに、PNG を復号し直さない。 */
@@ -168,7 +239,22 @@ class HistoryStore(context: Context) {
     private fun encodePng(bitmap: Bitmap): ByteArray = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
 
     private fun write(items: List<HistoryItem>) {
-        index.writeText(toJson(items, imagePath = false).toString())
+        // 新しい版が書いた項目の、この版が知らない値（hiresScale、TALL の向きなど）を消さないよう、元の index.json の値を引き継ぐ
+        val old = HashMap<String, JSONObject>()
+        runCatching {
+            val a = JSONArray(index.readText())
+            for (i in 0 until a.length()) a.getJSONObject(i).let { old[it.getString("id")] = it }
+        }
+        val arr = toJson(items, imagePath = false)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val prev = old[o.getString("id")] ?: continue
+            prev.keys().forEach { k -> if (!o.has(k)) o.put(k, prev.get(k)) }
+            prev.optString("orientation").let { r -> if (r.isNotEmpty() && runCatching { Orientation.valueOf(r) }.isFailure) o.put("orientation", r) }
+        }
+        val tmp = File(index.path + ".part")
+        tmp.writeText(arr.toString())
+        if (!tmp.renameTo(index)) { index.writeText(arr.toString()); tmp.delete() }
     }
 
     /** 一覧の JSON。書き出しのときは、zip の中の画像の場所（images/<id>.png）も入れる。 */
@@ -181,6 +267,10 @@ class HistoryStore(context: Context) {
                 .put("totalMillis", it.totalMillis).put("createdAt", it.createdAt)
                 .put("baseSteps", it.baseSteps).put("hiresSteps", it.hiresSteps).put("denoise", it.denoise).put("variant", it.variant)
                 .put("loras", JSONArray().also { a -> it.loras.forEach { u -> a.put(JSONObject().put("name", u.name).put("strength", u.strength.toDouble())) } })
+            if (it.detailed) {
+                o.put("parentId", it.parentId).put("detailDenoise", it.detailDenoise)
+                    .put("detailRegions", JSONArray().also { a -> it.detailRegions.forEach { r -> a.put(JSONArray().put(r.x).put(r.y).put(r.w).put(r.h)) } })
+            }
             // 古い版のアプリでも読めるように、最初の LoRA を "lora" / "loraStrength" にも入れる
             it.loras.firstOrNull()?.let { u -> o.put("lora", u.name).put("loraStrength", u.strength.toDouble()) }
             if (imagePath && File(dir, "${it.id}.png").isFile) o.put("image", "images/${it.id}.png")
@@ -296,6 +386,7 @@ class HistoryStore(context: Context) {
     private companion object {
         val ID = Regex("\\d+")
         val IMAGE = Regex("images/(\\d+)\\.png")
+        const val LATENT_MAGIC = "DSXLLAT1"
         /** 取り込む zip の上限（一覧は数 MB もあれば十分。画像は 1080p の PNG より十分大きく取る）。 */
         const val MAX_INDEX_BYTES = 8 shl 20
         const val MAX_IMAGE_BYTES = 64L shl 20

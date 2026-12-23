@@ -28,6 +28,8 @@ import com.dragonspeedxl.app.engine.NativeEngine
 import com.dragonspeedxl.app.engine.Orientation
 import com.dragonspeedxl.app.engine.PendingGeneration
 import com.dragonspeedxl.app.engine.Progress
+import com.dragonspeedxl.app.engine.REFINE_DENOISE
+import com.dragonspeedxl.app.engine.RefineRect
 import com.dragonspeedxl.app.engine.RootMetrics
 import com.dragonspeedxl.app.engine.Stage
 import com.dragonspeedxl.app.lora.LoraConverter
@@ -383,8 +385,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val p = progress
             val id = runningId?.let { jobIdOf(it) }
             val dp = decodeProgress
+            val detail = if (detailTotal > 0) "細部 ${detailIndex.coerceIn(1, detailTotal)}/$detailTotal · " else ""
             return when {
-                running && p != null -> "Progress: ${stageLabel(p)} · Job #$id"
+                running && p != null -> "Progress: $detail${stageLabel(p)} · Job #$id"
                 running -> "Progress: 準備中 · Job #$id"
                 decodingJobs > 0 -> "Progress: ${dp?.let { stageLabel(it) } ?: "VAE"} · Job #${decodeId?.let { jobIdOf(it) }}"
                 modelBusy -> "Progress: ${loadProgress?.let { (d, t) -> "モデルをロード中 $d/$t" } ?: "モデルを処理中"}"
@@ -703,9 +706,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             pruneMixes(dir, keep = MIX_KEEP - 1)
             onProgress(Progress(Stage.MIX, 0, 100))
             val parts = sorted.map { LoraMixer.Part(it.name, it.strength, loraCoefficient(it.name).toDouble()) }
+            val t0 = android.os.SystemClock.elapsedRealtime()
             val r = LoraMixer(newConverter()).mix(parts, lorasDir(), native.modelDir, dir, key,
                 progress = { f -> onProgress(Progress(Stage.MIX, (f * 100).toInt().coerceIn(0, 100), 100)) }, cancelled = cancelled)
-            android.util.Log.i("dsxl-lora", "mix $key: c=${r.c} truncated=${r.truncated}/${r.tensors} over=${r.overRatio} clip=${r.clipFiles}")
+            android.util.Log.i("dsxl-lora", "mix $key: ${android.os.SystemClock.elapsedRealtime() - t0} ms native=${com.dragonspeedxl.app.lora.NativeLora.ok} " +
+                "c=${r.c} truncated=${r.truncated}/${r.tensors} over=${r.overRatio} clip=${r.clipFiles}")
         }
         val c = org.json.JSONObject(meta.readText()).getDouble("c").toFloat()
         return req.copy(lora = "$MIX_DIR/$key", loraAlpha = c, loraTeAlpha = 1f)
@@ -855,7 +860,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun historyJump(page: Int) { historyRandomJobs = null; historyPage = page.coerceIn(1, historyPageCount) }
     fun historyRandom() { historyRandomJobs = filteredHistory.shuffled().take(historyPageSize) }
 
-    fun toggleHistoryDeleteMode() { historyDeleteMode = !historyDeleteMode; historySelectedIds = emptySet() }
+    fun toggleHistoryDeleteMode() { historyDeleteMode = !historyDeleteMode; historySelectedIds = emptySet(); historyCompareMode = false; compareIds = emptyList() }
+
+    // ---- 比較（履歴の 2 枚を、境界線をずらして見比べる）----
+    /** 比べる 2 枚を選んでいる最中か */
+    var historyCompareMode by mutableStateOf(false)
+        private set
+    /** 選んだ順の id（1 つ目が A、2 つ目が B） */
+    var compareIds by mutableStateOf<List<String>>(emptyList())
+        private set
+    /** 比較の全画面で出している 2 枚（A, B）。null なら閉じている */
+    var comparePair by mutableStateOf<Pair<HistoryItem, HistoryItem>?>(null)
+        private set
+
+    /** 比較の選択を始める・やめる。始めるとき、表示中の履歴があれば A として選んでおく（あと 1 枚タップすれば開く）。 */
+    fun toggleHistoryCompareMode() {
+        if (historyCompareMode) {
+            historyCompareMode = false
+            compareIds = emptyList()
+            return
+        }
+        historyDeleteMode = false
+        historySelectedIds = emptySet()
+        compareIds = listOfNotNull(activeId?.takeIf { id -> history.any { it.id == id } })
+        historyCompareMode = true
+    }
+
+    /** 比べる画像を選ぶ・外す。2 枚そろったら全画面の比較を開き、選択モードを抜ける。 */
+    fun toggleCompareSelected(id: String) {
+        compareIds = if (id in compareIds) compareIds - id else compareIds + id
+        if (compareIds.size < 2) return
+        val a = history.firstOrNull { it.id == compareIds[0] }
+        val b = history.firstOrNull { it.id == compareIds[1] }
+        historyCompareMode = false
+        compareIds = emptyList()
+        if (a != null && b != null) comparePair = a to b
+    }
+
+    fun swapCompare() { comparePair = comparePair?.let { (a, b) -> b to a } }
+    fun closeCompare() { comparePair = null }
+
+    /** 比較用の原寸の画像（IO のスレッドで呼ぶ）。 */
+    fun fullBitmap(item: HistoryItem): Bitmap? = store.loadBitmap(item)
     fun toggleHistorySelected(id: String) {
         historySelectedIds = if (id in historySelectedIds) historySelectedIds - id else historySelectedIds + id
     }
@@ -944,6 +990,98 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** このジョブを ✨ Hires 化できるか。 */
     fun canRefine(item: HistoryItem): Boolean = !busy && hiresAvailable && !item.hires && lastBase?.first == item.id
+
+    // ---- 細部リファイン（領域の描き直し。docs/refine.md）----
+    /** 領域を選ぶ全画面を開いているか */
+    var detailEditing by mutableStateOf(false)
+        private set
+    /** 実行中の細部リファインの窓の数（0 なら細部リファインではない）と、今の窓の番号（1 から） */
+    private var detailTotal by mutableStateOf(0)
+    private var detailIndex by mutableStateOf(0)
+
+    /**
+     * この項目に細部リファインを掛けられるか: Hires の画像で、最終 latent が履歴に保存されている（この機能を入れた版以降の生成）。
+     * 取り込んだ履歴や、Base のみ・古い版の生成には掛けられない。
+     */
+    fun canDetail(item: HistoryItem?): Boolean = item != null && item.hires && !busy && hiresAvailable && previewBitmap != null && store.hasLatent(item)
+
+    fun openDetail() { if (canDetail(activeItem)) detailEditing = true }
+    fun closeDetail() { detailEditing = false }
+
+    /**
+     * 表示中の項目の rects（最終画像の画素）を、順に描き直す（窓 1 枚で約 2 秒の見込み）。結果は新しい履歴の項目（親の id と領域を持つ）。
+     * 条件（プロンプト・seed・LoRA）は元の項目のもの。元の項目の LoRA が今は無いときは掛けられない。
+     */
+    fun refineDetail(rects: List<RefineRect>) {
+        val parent = activeItem ?: return
+        val src = previewBitmap ?: return
+        detailEditing = false
+        if (busy || rects.isEmpty() || !canDetail(parent)) return
+        val missing = parent.loras.filterNot { File(lorasDir(), it.name + LORA_SUFFIX).isFile }
+        if (missing.isNotEmpty()) {
+            error = "LoRA「${missing.joinToString("」「") { it.name }}」が無いため、細部リファインできません"
+            return
+        }
+        running = true
+        error = null
+        progress = null
+        doneNote = null
+        detailTotal = rects.size
+        detailIndex = 0
+        val id = store.newId()
+        runningId = id
+        lastBase = null   // エンジンは条件を差し替えるので、直前の Base の Hires 化はできなくなる
+        livePreview = null
+        job = viewModelScope.launch {
+            try {
+                engine.prepare()?.let { throw IllegalStateException(it) }
+                val latent = withContext(Dispatchers.IO) { store.loadLatent(parent) } ?: throw IllegalStateException("この画像の latent が読めません")
+                val req0 = GenerationRequest(parent.prompt, parent.orientation, parent.seed, hires = true, steps = parent.baseSteps,
+                    hiresSteps = parent.hiresSteps.coerceAtLeast(1), hiresDenoise = parent.denoise, loras = parent.loras)
+                val req = withContext(Dispatchers.IO) {
+                    val ctx = coroutineContext
+                    resolveLora(req0) { !ctx.isActive }
+                }
+                val (bmp, timings) = native.refineRegions(req, latent, src, rects, REFINE_DENOISE, ::onDetailProgress)
+                val ms = timings.sumOf { it.millis }
+                val item = parent.copy(
+                    id = id, createdAt = System.currentTimeMillis(), totalMillis = ms,
+                    parentId = parent.id, detailRegions = parent.detailRegions + rects, detailDenoise = REFINE_DENOISE,
+                )
+                pendingItem = item
+                activeId = item.id
+                previewBitmap = bmp
+                historyRandomJobs = null
+                doneNote = "細部リファイン完了 · Job #${item.jobId} · ${rects.size} 領域 · ${"%.1f".format(ms / 1000.0)}s"
+                launch {
+                    val items = withContext(Dispatchers.IO) {
+                        store.copyLatent(parent, item.id)   // 続けて別の領域にも掛けられるように（latent は元のまま）
+                        store.save(bmp, item, null)
+                        store.load()
+                    }
+                    history = items
+                    historyRandomJobs = null
+                    if (pendingItem?.id == item.id) pendingItem = null
+                }
+            } catch (e: CancellationException) {
+                error = "キャンセルしました"
+                throw e
+            } catch (e: Throwable) {
+                error = "細部リファインに失敗: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                running = false
+                runningId = null
+                progress = null
+                detailTotal = 0
+                refreshNativeStatus()
+            }
+        }
+    }
+
+    private fun onDetailProgress(p: Progress) {
+        if (p.stage == Stage.HIRES_UNET && p.step == 1) detailIndex++   // 窓ごとに Hires sampling 1/4 から始まる
+        progress = p
+    }
 
     /** 実行中のジョブ（CLIP・UNet）を中断する。裏で動いている前のジョブの VAE は止めない。 */
     fun cancel() {

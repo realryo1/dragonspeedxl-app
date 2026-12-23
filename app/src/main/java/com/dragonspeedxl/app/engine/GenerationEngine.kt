@@ -61,6 +61,8 @@ class GenerationResult(
     val hiresDone: Boolean,
     /** Base の latent をエンジン側に保持している場合のハンドル（後から Hires 化するため）。0 は無し */
     val baseHandle: Long = 0L,
+    /** Hires の最終 latent（4×(高さ/8)×(幅/8)）。履歴に保存して、あとで細部リファインに使う。Hires なしや取れなかったときは null */
+    val latent: FloatArray? = null,
 ) {
     val totalMillis: Long get() = timings.sumOf { it.millis }
 }
@@ -79,7 +81,24 @@ class PendingGeneration(
     /** Hires を掛けていない Base のとき、後から Hires 化するための Base の ticket（0 は掛けられない） */
     val baseTicket: Long,
     internal val tracker: Any,
+    /** Hires の最終 latent（GenerationResult.latent に引き継ぐ） */
+    val latent: FloatArray? = null,
 )
+
+/** 細部リファイン（領域の描き直し）の領域。最終画像（1080p）の画素。 */
+data class RefineRect(val x: Int, val y: Int, val w: Int, val h: Int)
+
+/**
+ * 細部リファインの窓（タイルのグラフ 1 枚分）に収まる、領域の最大の大きさ（画素）。engine/refine.cpp の PlanRefineWindow と同じ計算:
+ * 窓（縦 576×1024、横 1024×576）から、余白 16 画素ずつと、格子のずれ 8 画素を引く。
+ */
+fun refineMaxRegion(o: Orientation): Pair<Int, Int> {
+    val (ww, wh) = if (o == Orientation.PORTRAIT) 576 to 1024 else 1024 to 576
+    return (ww - 2 * 16 - 8) to (wh - 2 * 16 - 8)
+}
+
+/** 細部リファインの denoise（docs/refine.md の 12.2 節。0.4 は指の間に余計な物が出た）。engine/refine.h の kRefineDenoise と同じ。 */
+const val REFINE_DENOISE = 0.30
 
 /** 生成エンジンの共通インターフェース。実装は NativeEngine（QNN HTP / GPU）。 */
 interface GenerationEngine {
