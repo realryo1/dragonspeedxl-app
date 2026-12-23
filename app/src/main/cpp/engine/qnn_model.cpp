@@ -6,6 +6,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <android/log.h>
 #include <algorithm>
@@ -180,20 +183,36 @@ void QnnBackendLib::Vote() {
     hmx.hmxV2Config.hmxVoltageCornerMax = DCVS_EXP_VCORNER_MAX;
     hmx.hmxV2Config.hmxPerfMode = QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_HIGH;
 
-    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs[] = {&dcvs, &poll, &lat, &hmx, nullptr};
-    Qnn_ErrorHandle_t e = pi.setPowerConfig(pid, cfgs);
-    if (e != QNN_SUCCESS && get_id(true)) { dcvs.dcvsV3Config.contextId = pid; e = pi.setPowerConfig(pid, cfgs); }   // 古い（別スレッドの）ID だったときのやり直し
-    if (e != QNN_SUCCESS) {   // HMX の投票が通らない SoC / 版でも、従来の投票は入れる
-        __android_log_print(ANDROID_LOG_WARN, "dsxl-qnn", "HTP power vote with HMX_V2 failed (code %d); retrying without it", static_cast<int>(e));
-        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs2[] = {&dcvs, &poll, &lat, nullptr};
-        e = pi.setPowerConfig(pid, cfgs2);
-        hmx_ = false;
-    } else {
+    // CENG（Compute Engine）のクロックも最大に固定する。非対応 SoC / 版では自動で外して再試行する。
+    QnnHtpPerfInfrastructure_PowerConfig_t ceng = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+    ceng.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_CENG;
+    ceng.cengConfig.cengVoltageCornerMin = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+    ceng.cengConfig.cengVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+    ceng.cengConfig.cengVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+    ceng.cengConfig.cengPerfMode = QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_HIGH;
+
+    const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs_all[] = {&dcvs, &poll, &lat, &hmx, &ceng, nullptr};
+    Qnn_ErrorHandle_t e = pi.setPowerConfig(pid, cfgs_all);
+    if (e != QNN_SUCCESS && get_id(true)) { dcvs.dcvsV3Config.contextId = pid; e = pi.setPowerConfig(pid, cfgs_all); }   // 古い（別スレッドの）ID だったときのやり直し
+    if (e == QNN_SUCCESS) {
         hmx_ = true;
+        ceng_ = true;
+    } else {
+        ceng_ = false;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs_hmx[] = {&dcvs, &poll, &lat, &hmx, nullptr};
+        e = pi.setPowerConfig(pid, cfgs_hmx);
+        if (e != QNN_SUCCESS) {   // HMX の投票が通らない SoC / 版でも、従来の投票は入れる
+            __android_log_print(ANDROID_LOG_WARN, "dsxl-qnn", "HTP power vote with HMX_V2 failed (code %d); retrying without it", static_cast<int>(e));
+            const QnnHtpPerfInfrastructure_PowerConfig_t* cfgs_min[] = {&dcvs, &poll, &lat, nullptr};
+            e = pi.setPowerConfig(pid, cfgs_min);
+            hmx_ = false;
+        } else {
+            hmx_ = true;
+        }
     }
     power_ = e == QNN_SUCCESS;
-    __android_log_print(power_ ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "dsxl-qnn", "HTP power vote: %s (code %d, hmx %d, thread %zu, %zu ids)", power_ ? "ok" : "failed", static_cast<int>(e),
-                        hmx_ ? 1 : 0, std::hash<std::thread::id>()(tid) % 100000, power_ids_.size());
+    __android_log_print(power_ ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "dsxl-qnn", "HTP power vote: %s (code %d, hmx %d, ceng %d, thread %zu, %zu ids)", power_ ? "ok" : "failed", static_cast<int>(e),
+                        hmx_ ? 1 : 0, ceng_ ? 1 : 0, std::hash<std::thread::id>()(tid) % 100000, power_ids_.size());
     PinToPrimeCores();
 }
 
@@ -515,11 +534,43 @@ bool QnnModel::ApplyAdapter(const std::string& path, std::string* err) {
     return true;
 }
 
+namespace {
+
+void ConvertF32ToF16(const float* src, uint16_t* dst, size_t n) {
+    size_t i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t vf = vld1q_f32(src + i);
+        const float16x4_t vh = vcvt_f16_f32(vf);
+        vst1_u16(dst + i, vreinterpret_u16_f16(vh));
+    }
+#endif
+    for (; i < n; i++) { __fp16 h = static_cast<__fp16>(src[i]); std::memcpy(&dst[i], &h, 2); }
+}
+
+void ConvertF16ToF32(const uint16_t* src, float* dst, size_t n) {
+    size_t i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        const float16x4_t vh = vreinterpret_f16_u16(vld1_u16(src + i));
+        const float32x4_t vf = vcvt_f32_f16(vh);
+        vst1q_f32(dst + i, vf);
+    }
+#endif
+    for (; i < n; i++) { __fp16 h; std::memcpy(&h, &src[i], 2); dst[i] = static_cast<float>(h); }
+}
+
+}  // namespace
+
 bool QnnModel::Run(const std::map<std::string, const void*>& in, const std::map<std::string, void*>& out, std::string* err) {
     auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
+    std::lock_guard<std::mutex> exec(lib_->exec_mu);   // 同じ backend では 1 グラフずつ。バッファ再利用もこのロックで保護する
+    if (in16_buf_.size() != in_.size()) in16_buf_.resize(in_.size());
+    if (out16_buf_.size() != out_.size()) out16_buf_.resize(out_.size());
     std::vector<Qnn_Tensor_t> ti, to;
+    ti.reserve(in_.size());
+    to.reserve(out_.size());
     // FP16 の入出力は、呼び出し側の float32 の配列と、ここで相互に変換する（LoRA つきベースの bin は FP16 の入出力。従来の bin は float32）
-    std::vector<std::vector<uint16_t>> in16(in_.size()), out16(out_.size());
     for (size_t k = 0; k < in_.size(); k++) {
         const TensorDesc& d = in_[k];
         auto it = in.find(d.name);
@@ -528,9 +579,9 @@ bool QnnModel::Run(const std::map<std::string, const void*>& in, const std::map<
         if (d.dtype == QNN_DATATYPE_FLOAT_16) {
             const size_t n = d.bytes / 2;
             const float* src = static_cast<const float*>(it->second);
-            in16[k].resize(n);
-            for (size_t i = 0; i < n; i++) { __fp16 h = static_cast<__fp16>(src[i]); std::memcpy(&in16[k][i], &h, 2); }
-            TSetBuf(t, in16[k].data(), d.bytes);
+            if (in16_buf_[k].size() < n) in16_buf_[k].resize(n);
+            ConvertF32ToF16(src, in16_buf_[k].data(), n);
+            TSetBuf(t, in16_buf_[k].data(), d.bytes);
         } else {
             TSetBuf(t, const_cast<void*>(it->second), d.bytes);
         }
@@ -541,11 +592,15 @@ bool QnnModel::Run(const std::map<std::string, const void*>& in, const std::map<
         auto it = out.find(d.name);
         if (it == out.end()) return fail("出力先が足りません: " + d.name);
         Qnn_Tensor_t t = d.tensor; TSetName(t, d.name.c_str()); TSetDims(t, const_cast<uint32_t*>(d.dims.data()));
-        if (d.dtype == QNN_DATATYPE_FLOAT_16) { out16[k].resize(d.bytes / 2); TSetBuf(t, out16[k].data(), d.bytes); }
-        else TSetBuf(t, it->second, d.bytes);
+        if (d.dtype == QNN_DATATYPE_FLOAT_16) {
+            const size_t n = d.bytes / 2;
+            if (out16_buf_[k].size() < n) out16_buf_[k].resize(n);
+            TSetBuf(t, out16_buf_[k].data(), d.bytes);
+        } else {
+            TSetBuf(t, it->second, d.bytes);
+        }
         to.push_back(t);
     }
-    std::lock_guard<std::mutex> exec(lib_->exec_mu);   // 同じ backend では 1 グラフずつ。待った時間は busy に含めない
     const uint64_t t0 = NowNs();
     lib_->run_start_ns = t0;
     Qnn_ErrorHandle_t e = lib_->qnn.graphExecute(graph_, ti.data(), static_cast<uint32_t>(ti.size()), to.data(), static_cast<uint32_t>(to.size()), nullptr, nullptr);
@@ -555,7 +610,7 @@ bool QnnModel::Run(const std::map<std::string, const void*>& in, const std::map<
     for (size_t k = 0; k < out_.size(); k++) {
         if (out_[k].dtype != QNN_DATATYPE_FLOAT_16) continue;
         float* dst = static_cast<float*>(out.find(out_[k].name)->second);
-        for (size_t i = 0; i < out16[k].size(); i++) { __fp16 h; std::memcpy(&h, &out16[k][i], 2); dst[i] = static_cast<float>(h); }
+        ConvertF16ToF32(out16_buf_[k].data(), dst, out_[k].bytes / 2);
     }
     return true;
 }

@@ -63,6 +63,7 @@ public:
 private:
     void PinToPrimeCores();   // 呼び出しスレッドを最高周波数のコアに固定する（Vote から呼ぶ）
     bool hmx_ = false;        // HMX_V2 の投票が通ったか
+    bool ceng_ = false;       // CENG の投票が通ったか
     void* htp_lib_ = nullptr;
     void* sys_lib_ = nullptr;
     std::mutex vote_mu_;
@@ -108,6 +109,8 @@ private:
     std::string adapter_;            // 適用中の adapter のファイル
     void* adapter_map_ = nullptr;    // その mmap（適用後も、バックエンドが参照するかもしれないので残す）
     size_t adapter_map_size_ = 0;
+    // FP16 入出力変換用バッファ（exec_mu ロック下で使い回し、Run ごとの heap 確保・解放を避ける）
+    std::vector<std::vector<uint16_t>> in16_buf_, out16_buf_;
 };
 
 }  // namespace dsxl
